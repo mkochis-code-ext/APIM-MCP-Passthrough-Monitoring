@@ -1,0 +1,16 @@
+{
+  "servers": {
+    "databricks-mcp-apim": {
+      "type": "http",
+      "url": "https://<apim-name>.azure-api.net/databricks/mcp"
+    },
+    "foundry-mcp-apim": {
+      "type": "http",
+      "url": "https://<apim-name>.azure-api.net/foundry/mcp"
+    },
+    "learn-mcp-apim": {
+      "type": "http",
+      "url": "https://<apim-name>.azure-api.net/learn/mcp"
+    }
+  }
+}

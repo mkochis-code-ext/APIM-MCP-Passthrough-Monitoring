@@ -1,0 +1,27 @@
+<!--
+    Token endpoint (POST /token).
+    Transparent proxy to Entra's token endpoint. VS Code sends the authorization code,
+    PKCE code_verifier, client_id (the pre-registered public client) and redirect_uri;
+    Entra validates PKCE and returns the access + refresh tokens. The resulting access
+    token has audience api://<mcp_api_app_id>, which the MCP server policy validates.
+    Placeholder (__TENANT_ID__) is substituted by deploy-oauth-facade.ps1.
+-->
+<policies>
+    <inbound>
+        <base />
+        <set-backend-service base-url="https://login.microsoftonline.com/__TENANT_ID__/oauth2/v2.0" />
+        <rewrite-uri template="/token" />
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <set-header name="Access-Control-Allow-Origin" exists-action="override">
+            <value>*</value>
+        </set-header>
+        <base />
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>

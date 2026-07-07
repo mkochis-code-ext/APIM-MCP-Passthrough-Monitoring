@@ -1,0 +1,40 @@
+<!--
+    OAuth 2.0 Authorization Server Metadata (RFC 8414).
+    Served at <gateway>/.well-known/oauth-authorization-server so the MCP client
+    (VS Code) can discover the authorization endpoints. All endpoints point back at
+    this APIM facade; the facade then brokers the flow to Microsoft Entra ID.
+    Placeholders (__GATEWAY_URL__, __OAUTH_SCOPE__) are substituted by deploy-oauth-facade.ps1.
+-->
+<policies>
+    <inbound>
+        <return-response>
+            <set-status code="200" reason="OK" />
+            <set-header name="Content-Type" exists-action="override">
+                <value>application/json; charset=utf-8</value>
+            </set-header>
+            <set-header name="Access-Control-Allow-Origin" exists-action="override">
+                <value>*</value>
+            </set-header>
+            <set-body>{
+    "issuer": "__GATEWAY_URL__",
+    "authorization_endpoint": "__GATEWAY_URL__/authorize",
+    "token_endpoint": "__GATEWAY_URL__/token",
+    "registration_endpoint": "__GATEWAY_URL__/register",
+    "response_types_supported": ["code"],
+    "grant_types_supported": ["authorization_code", "refresh_token"],
+    "code_challenge_methods_supported": ["S256"],
+    "token_endpoint_auth_methods_supported": ["none"],
+    "scopes_supported": ["__OAUTH_SCOPE__", "openid", "offline_access"]
+}</set-body>
+        </return-response>
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <base />
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>
