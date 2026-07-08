@@ -406,6 +406,239 @@ Because Databricks receives a **per-user** token, the same activity is *also* at
 
 ---
 
+## Authentication schemes: how APIM can front an MCP backend
+
+Every request through the gateway has **two legs**, and each leg can be secured independently:
+
+1. **Client -> APIM** (the *inbound* leg): who is the caller, and can APIM prove it?
+2. **APIM -> backend** (the *outbound* leg): what credential (if any) does the backend see?
+
+In this repo the inbound leg is always the same - a per-user Microsoft Entra ID token obtained through OAuth 2.1 + PKCE (via the [OAuth façade](#how-the-policies-work-together-the-oauth-façade--the-mcp-server-policies)) and validated by `validate-azure-ad-token`. What varies is the **outbound** leg. The schemes below are ordered roughly from strongest to weakest identity guarantees.
+
+| # | Scheme | Backend sees | Per-user backend authz | Backend audit shows | Standing secret | Used in this repo |
+|---|---|---|---|---|---|---|
+| 1 | [On-Behalf-Of exchange](#scheme-1-on-behalf-of-obo-token-exchange) | A fresh per-user token minted for the backend audience | **Yes** (backend enforces the real user's grants) | The **real user** | Broker secret only (mints tokens, grants no data access) | Databricks, Foundry |
+| 2 | [Auth at APIM, no backend credential](#scheme-2-auth-at-apim-no-backend-credential) | Nothing (header stripped) | N/A (public backend) | Anonymous / APIM egress IP | **None** | Microsoft Learn |
+| 3 | [Auth at APIM + shared key to backend](#scheme-3-auth-at-apim--shared-key-to-the-backend) | A shared PAT / API key | **No** (everyone impersonates the key's owner) | The **service account**, never the user | Yes - a live data credential | Original Databricks design (replaced by OBO) |
+| 4 | [APIM managed identity -> backend](#scheme-4-apim-managed-identity---backend-app-identity) | An app-only token for APIM's identity | **No** (one app principal) | The APIM identity | None (certificate managed by Azure) | Not used (viable for app-level backends) |
+| 5 | [Token passthrough](#scheme-5-token-passthrough-anti-pattern) | The caller's original token | Superficially yes - but see below | The user (misleadingly) | None | **Deliberately avoided** |
+| 6 | [Subscription key only](#scheme-6-apim-subscription-key-only) | Anything from 2-4 | No user identity at all | Depends on outbound leg | APIM key per team/app | Not used (`subscriptionRequired = false`) |
+
+### Scheme 1: On-Behalf-Of (OBO) token exchange
+
+**What it is.** APIM validates the caller's Entra token, then exchanges it (plus its own client secret) at Entra for a **new** token whose audience is the backend resource and whose subject is still the calling user. The backend authenticates a real user and enforces that user's permissions. Implemented by [obo-mcp-policy.xml.tftpl](terraform/project/templates/obo-mcp-policy.xml.tftpl); see the [deep dive](#deep-dive-the-on-behalf-of-obo-flow) below.
+
+**Strengths**
+- **True end-to-end identity**: the backend (Databricks Unity Catalog, Foundry RBAC) enforces *the caller's own* grants - APIM cannot over-grant, and a compromised gateway cannot read more than the current caller could.
+- **Two independent audit planes**: APIM logs the caller *and* the backend logs the same caller - attribution survives even if one plane is misconfigured.
+- **No standing data credential**: the only secret (App A's client secret) can mint tokens but grants no data access by itself; leaking it without a valid user assertion is useless for data exfiltration.
+- Revocation and Conditional Access apply per user, centrally, in Entra.
+
+**Weaknesses**
+- **Most setup**: two app registrations, delegated permission on the backend resource, admin (or per-user) consent, and per-user provisioning in the backend (e.g. Databricks SCIM + Unity Catalog grants).
+- Only works when the backend **accepts Entra tokens** for the calling tenant (Databricks, Foundry, Azure services; not arbitrary SaaS).
+- The token exchange adds a network round-trip - mitigated here by the per-user cache (`obo_cache_seconds`).
+- A user with no backend identity gets a `403` **by design** - onboarding is a hard dependency.
+
+### Scheme 2: Auth at APIM, no backend credential
+
+**What it is.** The backend is public and needs no credential (e.g. the Microsoft Learn MCP server). APIM still demands a valid Entra token inbound - the governance chokepoint is preserved - then **deletes the `Authorization` header** so the caller's token never leaves the gateway, and forwards the request unauthenticated. Implemented by [auth-passthrough-mcp-policy.xml.tftpl](terraform/project/templates/auth-passthrough-mcp-policy.xml.tftpl); walkthrough in [Adding a passthrough server with no backend auth](#adding-a-passthrough-server-with-no-backend-auth-microsoft-learn-example).
+
+**Strengths**
+- **Zero credential surface**: no secret, no app permission, no consent, no backend onboarding.
+- Full inbound governance anyway: sign-in required, per-user rate-limit, per-identity App Insights attribution - a public tool becomes a *governed* tool.
+- Trivial to add a server: no identity work at all beyond the shared inbound validation.
+
+**Weaknesses**
+- Only fits backends that genuinely require no auth - the moment the backend adds auth you must move to another scheme.
+- Backend-side audit is blind (all traffic looks like APIM's egress IP); attribution exists **only** in the APIM/App Insights plane.
+- No per-user data authorization at the backend - anyone who can sign in sees exactly what everyone else sees.
+
+### Scheme 3: Auth at APIM + shared key to the backend
+
+**What it is.** The caller authenticates to APIM per-user (same inbound validation as schemes 1-2), but APIM injects a **shared, long-lived backend credential** - a Databricks PAT, an API key - from Key Vault via a named value:
+
+```xml
+<!-- After validate-azure-ad-token + rate-limit, replace the caller token with the stored key -->
+<set-header name="Authorization" exists-action="override">
+  <value>Bearer {{databricks-pat}}</value>   <!-- Key Vault-backed named value -->
+</set-header>
+```
+
+This was the **original design of this demo** for Databricks, before it was replaced by OBO.
+
+**Strengths**
+- **Works with any backend** that takes a key - no Entra support, consent, or per-user backend provisioning required.
+- Simple: one secret in Key Vault, one policy line; users don't need backend identities.
+- The inbound leg still gives you per-user attribution *at the gateway* (who called, when, how often) plus per-user rate-limiting.
+
+**Weaknesses**
+- **All callers impersonate one identity.** The backend authorizes the *key's* owner, so every user gets the union of that service account's access - least-privilege per user is impossible.
+- **Backend audit is wrong**: Unity Catalog / query history attributes everything to the service account. Gateway logs and backend logs can no longer be correlated per user by the backend's own tooling.
+- **Standing credential risk**: the PAT is a live data credential; leak it and data access follows. It needs rotation, scoping, and expiry management.
+- A confused-deputy shape: APIM (the deputy) holds power the caller shouldn't have; only the gateway policy stands between a caller and the service account's full access.
+
+> **Rule of thumb:** use scheme 3 only when the backend cannot accept Entra tokens (scheme 1) and isn't public (scheme 2) - and then scope the key as narrowly as the backend allows.
+
+### Scheme 4: APIM managed identity -> backend (app identity)
+
+**What it is.** APIM's **system-assigned managed identity** acquires an app-only token for the backend (`authentication-managed-identity` policy). Like scheme 3, the backend sees a single principal - but the "secret" is an Azure-managed certificate that never leaves the platform.
+
+**Strengths:** no secret to store or rotate at all; native Entra RBAC on the backend for the APIM principal; the strongest option when calls are legitimately **service-level** (not on behalf of a user).
+
+**Weaknesses:** same identity-collapse problem as scheme 3 - one principal, no per-user backend authz or audit. Only works for Entra-protected backends, at which point OBO (scheme 1) is usually the better fit for user-facing MCP traffic.
+
+### Scheme 5: Token passthrough (anti-pattern)
+
+**What it is.** APIM forwards the caller's inbound token to the backend unchanged. **This repo deliberately never does this**, and the [MCP authorization spec explicitly prohibits it](https://modelcontextprotocol.io/specification/draft/basic/authorization).
+
+**Why it's tempting:** zero configuration - no exchange, no secret, and the backend "sees the user".
+
+**Why it's wrong**
+- **Audience violation**: the token was minted for `api://<mcp_api_app_id>` (APIM), not for the backend. A backend that accepts it isn't validating its audience - and any other service the token reaches could be replayed against.
+- **Confused deputy / lateral movement**: every downstream hop receives a credential valid at the *gateway*, and can replay it to any other resource that mis-validates.
+- Breaks the trust-boundary model: you can no longer reason about which token is valid where.
+
+OBO is the correct version of this instinct: the backend still sees the user, but through a **new, audience-bound** token.
+
+### Scheme 6: APIM subscription key only
+
+**What it is.** APIM's built-in subscription keys (`Ocp-Apim-Subscription-Key`) gate the inbound leg instead of (or alongside) user tokens. This repo sets `subscriptionRequired = false` everywhere.
+
+**Strengths:** trivial to issue/revoke per team or app; useful as a *second* factor for quota/product segmentation on top of user auth.
+
+**Weaknesses:** a key identifies a **subscription**, not a person - no user attribution, no per-user backend authz, and keys get shared and leaked. Unsuitable alone for the "who called which tool" requirement this demo exists to answer.
+
+---
+
+### Deep dive: the On-Behalf-Of (OBO) flow
+
+OBO ([RFC 8693 token exchange, as profiled by Microsoft identity platform](https://learn.microsoft.com/entra/identity-platform/v2-oauth2-on-behalf-of-flow)) lets a **middle tier** (APIM) call a **downstream resource** (Databricks/Foundry) as the **original user**, without ever holding the user's password or forwarding the user's original token.
+
+#### The cast
+
+| Actor | In this repo | Role in OBO |
+|---|---|---|
+| Public client | VS Code / GitHub Copilot (**App B**, `mcp_client_app_id`) | Signs the user in (PKCE), obtains token *for APIM* |
+| Middle tier | APIM policy (**App A**, `mcp_api_app_id` + `obo_client_secret`) | Validates inbound token, performs the exchange |
+| Authorization server | Microsoft Entra ID (`entra_tenant_id`) | Verifies the assertion + App A's credentials, mints the downstream token |
+| Downstream resource | Databricks (`2ff814a6-.../.default`) or Foundry (`https://mcp.ai.azure.com/.default`) | Validates the new token, enforces the user's grants |
+
+#### What happens on the wire
+
+1. **Inbound token arrives.** VS Code sends `Authorization: Bearer <user-token>` where the token has `aud = api://<mcp_api_app_id>`, `scp = mcp.tools`, and the user's `oid`/`upn` claims. This token is only valid *at APIM* - Databricks would (correctly) reject it.
+2. **APIM validates it** (`validate-azure-ad-token`): signature against the tenant's keys, issuer, expiry, audience `api://<mcp_api_app_id>`, and optionally the allowed client app (`mcp_client_app_id`).
+3. **APIM calls Entra's token endpoint** (`send-request` in the policy) with five parameters:
+
+   ```
+   POST https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token
+   grant_type          = urn:ietf:params:oauth:grant-type:jwt-bearer
+   assertion           = <the caller's validated token>          # proof a real user is present
+   client_id           = <mcp_api_app_id>                        # App A identifies itself...
+   client_secret       = {{obo-client-secret}}                   # ...and authenticates (Key Vault-backed named value)
+   scope               = <backend>/.default                      # what resource the new token is FOR
+   requested_token_use = on_behalf_of
+   ```
+
+4. **Entra checks everything**: the assertion is a valid, unexpired token for App A; App A's secret is correct; App A holds the delegated permission on the target resource (e.g. `AzureDatabricks/user_impersonation`); and the **user (or an admin) has consented** to that permission. Any failure surfaces as an `AADSTS` error in a `502` from the policy.
+5. **Entra mints a new token**: `aud` = the backend resource, `sub`/`oid` = **the original user**, scopes = the granted delegated permissions. This is a *different* token - the caller's token never leaves APIM.
+6. **APIM caches and forwards.** The new token is cached per user (`cache-store-value`, key `<prefix>-obo-<oid>`, TTL `obo_cache_seconds`) and set as the outbound `Authorization` header. Databricks validates it like any Entra token and applies **that user's** Unity Catalog / Genie grants.
+
+**Two tokens, two trust boundaries** - the whole point in one line:
+
+```
+Token 1:  user ──► APIM        aud = api://<mcp_api_app_id>   (never forwarded)
+Token 2:  APIM ──► backend     aud = backend, sub = the user  (minted per user, cached)
+```
+
+#### How it's configured (checklist)
+
+| Piece | Where | What it does |
+|---|---|---|
+| App A (`mcp_api_app_id`) exposes `api://<id>/mcp.tools` | Entra ([Identities](#identities-microsoft-entra-id--databricks)) | Defines the inbound audience the policies validate |
+| App A **client secret** | Entra -> Key Vault -> named value `obo-client-secret` | Authenticates the middle tier in step 3; never visible to callers |
+| App A **delegated permission** on the backend (Databricks `user_impersonation`, Foundry `Foundry.Mcp.Tools`) | Entra API permissions + [consent](#consent) | Authorizes Entra to mint the downstream token in step 4 |
+| App B (`mcp_client_app_id`), public client + loopback redirects + `knownClientApplications` -> App A | Entra | Lets VS Code sign users in with combined consent |
+| `obo_scope` (`<resource>/.default`), `backend_host`, `backend_path`, `cache_prefix` | [terraform/project/main.tf](terraform/project/main.tf) template locals | The only four values that differ per OBO server |
+| `obo_cache_seconds` (default 3000s) | tfvars | Per-user token cache TTL - keep below the Entra access-token lifetime (~60-90 min) |
+| Per-user backend provisioning (SCIM + grants) | Databricks / Foundry | Without it the OBO token is valid but the backend returns `403` |
+
+**Common failure signatures** (full table in [Troubleshooting](#troubleshooting)): `AADSTS65001` = missing consent on the delegated permission; `AADSTS7000215` = the secret doesn't belong to `mcp_api_app_id` (Apps A/B swapped); backend `403` after a successful exchange = user not provisioned/granted at the backend.
+
+---
+
+## How the policies work together: the OAuth façade + the MCP server policies
+
+Secure access is produced by **two cooperating policy surfaces** on the same gateway:
+
+- The **OAuth façade** ([examples/oauth-facade](examples/oauth-facade)) - four tiny operations (`/.well-known/*`, `/register`, `/authorize`, `/token`) that exist only so the MCP client can *get* a token. It brokers to Entra and **issues no tokens itself**.
+- The **per-server MCP policies** (the OBO / auth-passthrough templates) - the enforcement point that *demands and validates* that token on **every** tool call, then handles the outbound leg.
+
+They interlock in two phases:
+
+### Phase 1 - discovery and sign-in (once per user)
+
+```mermaid
+sequenceDiagram
+    participant C as VS Code (MCP client)
+    participant S as MCP server policy
+    participant F as OAuth façade
+    participant A as Entra ID
+
+    C->>S: MCP request (no Authorization header)
+    S-->>C: 401 + WWW-Authenticate: resource_metadata=.../.well-known/oauth-protected-resource
+    C->>F: GET /.well-known/oauth-protected-resource (PRM, RFC 9728)
+    F-->>C: resource + authorization_servers = [gateway] + scopes
+    C->>F: GET /.well-known/oauth-authorization-server (RFC 8414)
+    F-->>C: authorize/token/register endpoints (all at the gateway)
+    C->>F: POST /register (DCR shim, RFC 7591)
+    F-->>C: client_id = the pre-registered App B (no secret, PKCE)
+    C->>F: GET /authorize (+ PKCE challenge)
+    F-->>C: 302 to Entra (client_id + scope api://<app-A>/mcp.tools pinned, PKCE passed through)
+    C->>A: user signs in, consents
+    A-->>C: authorization code
+    C->>F: POST /token (code + PKCE verifier)
+    F->>A: proxied unchanged
+    A-->>C: access token, aud = api://<app-A>
+```
+
+Each façade operation plays one narrow part:
+
+1. **The server policy starts the dance.** The first thing in *both* MCP templates is the `401` challenge: no `Authorization` header -> `WWW-Authenticate: Bearer resource_metadata="<gateway>/.well-known/oauth-protected-resource"`. This is the standard MCP auth entry point - the server policy tells the client *where to learn how to authenticate*.
+2. **PRM** (`/.well-known/oauth-protected-resource`, rendered from Terraform's `prm_metadata_json`) names the protected resource and points `authorization_servers` at **the gateway itself** - not Entra - because VS Code can't use Entra directly (no DCR, different metadata shape).
+3. **AS metadata** (`/.well-known/oauth-authorization-server`, [oauthmetadata-get.policy.xml](examples/oauth-facade/oauthmetadata-get.policy.xml)) advertises `/authorize`, `/token`, `/register` - all façade routes.
+4. **`/register`** ([register.policy.xml](examples/oauth-facade/register.policy.xml)) is a **DCR shim**: Entra doesn't support dynamic client registration, so it returns the pre-registered App B `client_id` and echoes the redirect URIs. No secret is issued - it's a public client secured by PKCE.
+5. **`/authorize`** ([authorize.policy.xml](examples/oauth-facade/authorize.policy.xml)) is a **302 redirect** to Entra's real authorize endpoint. It pins the `client_id` (App B) and the scope (`api://<app-A>/mcp.tools openid offline_access`), and passes the client's PKCE challenge, `redirect_uri`, and `state` through untouched - so PKCE is verified **end-to-end between VS Code and Entra**, not terminated at the façade.
+6. **`/token`** ([token.policy.xml](examples/oauth-facade/token.policy.xml)) is a **transparent proxy** to Entra's token endpoint. Entra validates the code + PKCE verifier and returns the tokens directly through the proxy. The façade never sees a secret and never mints anything.
+
+The net result of phase 1: VS Code holds an access token whose **audience is exactly what the server policies validate** (`api://<mcp_api_app_id>`). That audience is the contract that ties the two policy surfaces together. It's also why **one sign-in covers every MCP server** on the gateway - Databricks, Foundry, and Learn all validate the same audience, so the client reuses the same token.
+
+### Phase 2 - every tool call (the server policy pipeline)
+
+The token from phase 1 now hits the per-server policy on each request. In order ([obo-mcp-policy.xml.tftpl](terraform/project/templates/obo-mcp-policy.xml.tftpl)):
+
+| Step | Policy element | Security function |
+|---|---|---|
+| 1 | `choose` -> `401` + `WWW-Authenticate` | Re-issues the discovery challenge if the token is absent (also how *new* clients bootstrap) |
+| 2 | `validate-azure-ad-token` (tenant, audience `api://<app-A>`, optional `client-application-ids`) | **Authentication.** Rejects expired/forged/wrong-audience tokens; extracts claims into `jwt` |
+| 3 | `set-variable` `callerOid` / `userToken` | Pins the verified identity for everything downstream |
+| 4 | `rate-limit-by-key` (`counter-key` = `oid`) | **Per-identity throttling** - one user's runaway agent can't starve others; a tripped limit is a per-user `429` |
+| 5 | `cache-lookup-value` -> `send-request` (OBO) -> `cache-store-value` | **Credential exchange** (scheme 1): mint/reuse the per-user backend token; a failed exchange returns `502` with the `AADSTS` body |
+| 6 | `set-header Authorization` (override) | The outbound leg carries **only** the new token - the caller's token stops here |
+| 7 | `set-backend-service` + `rewrite-uri` | Host pin + path rewrite - requests can only go to the configured backend/path (no client-influenced routing) |
+| 8 | `trace` (mcp-server, caller-oid, caller-upn, request-body) | **Attribution.** The App Insights row that the workbook and KQL queries read |
+
+The [auth-passthrough template](terraform/project/templates/auth-passthrough-mcp-policy.xml.tftpl) (Learn) is the same pipeline with step 5-6 replaced by a single `set-header Authorization exists-action="delete"` - same challenge, same validation, same rate-limit, same trace; the outbound leg just carries nothing.
+
+### Why the split matters
+
+- **The façade holds no trust.** It redirects and proxies; Entra does all authentication and issuance. Compromising the façade config can't mint tokens.
+- **The server policies trust only Entra**, never the façade: `validate-azure-ad-token` checks Entra's signature/issuer/audience, so a token is accepted because *Entra* signed it for the right audience - regardless of how the client obtained it.
+- **Adding a server never touches auth.** New OBO or public servers reuse the same audience and façade ([adding a third server](#adding-a-third-server)); only backend host/path/scope change in the rendered template.
+- **Every enforcement decision happens per request** in the server policy - sign-in state lives in the client and in Entra, not in gateway sessions.
+
+---
+
 ## Adding another OBO server (Microsoft Foundry example)
 
 The OBO policy is a single shared template ([terraform/project/templates/obo-mcp-policy.xml.tftpl](terraform/project/templates/obo-mcp-policy.xml.tftpl)) rendered once per MCP server. Fronting **any** remote, Entra-protected MCP server is then mostly config - only the OBO target resource, the backend host, the outbound rewrite path, and a per-user cache prefix differ. Terraform ships a second server out of the box: **Microsoft Foundry MCP** (`https://mcp.ai.azure.com`), a cloud-hosted, Entra-authenticated MCP server that itself uses OBO and enforces per-user Foundry **project RBAC**. Tools: models, knowledge, evaluation.
